@@ -8,6 +8,7 @@ For details of how the dataset was prepared, see `repackage_data_reference.py`.
 """
 
 import os
+import re
 import argparse
 import time
 import requests
@@ -27,18 +28,57 @@ base_dir = get_base_dir()
 DATA_DIR = os.path.join(base_dir, "base_data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
+# Additional data roots can be specified via env var (pathsep separated).
+_extra_data_dirs = os.environ.get("NANOCHAT_EXTRA_DATA_DIRS", "")
+EXTRA_DATA_DIRS = [
+    os.path.abspath(path)
+    for path in _extra_data_dirs.split(os.pathsep)
+    if path.strip()
+]
+for directory in EXTRA_DATA_DIRS:
+    os.makedirs(directory, exist_ok=True)
+
+DATA_DIRS = [DATA_DIR, *EXTRA_DATA_DIRS]
+
+
+def _sort_key(filepath):
+    """Sort shard paths numerically by shard id when available."""
+
+    basename = os.path.basename(filepath)
+    match = re.search(r"(\d+)", basename)
+    return (int(match.group(1)) if match else float("inf"), basename, filepath)
+
 # -----------------------------------------------------------------------------
 # These functions are useful utilities to other modules, can/should be imported
 
-def list_parquet_files(data_dir=None):
-    """ Looks into a data dir and returns full paths to all parquet files. """
-    data_dir = DATA_DIR if data_dir is None else data_dir
-    parquet_files = sorted([
-        f for f in os.listdir(data_dir)
-        if f.endswith('.parquet') and not f.endswith('.tmp')
-    ])
-    parquet_paths = [os.path.join(data_dir, f) for f in parquet_files]
+def _parquet_files_in_dir(directory):
+    files = []
+    if not os.path.isdir(directory):
+        return files
+    for filename in os.listdir(directory):
+        if not filename.endswith('.parquet') or filename.endswith('.tmp'):
+            continue
+        files.append(os.path.join(directory, filename))
+    files.sort(key=_sort_key)
+    return files
+
+
+def list_parquet_files(data_dirs=None):
+    """Return sorted parquet file paths from one or more data directories."""
+
+    dirs = DATA_DIRS if data_dirs is None else data_dirs
+    parquet_paths = []
+    for directory in dirs:
+        parquet_paths.extend(_parquet_files_in_dir(directory))
+    parquet_paths.sort(key=_sort_key)
     return parquet_paths
+
+
+def list_parquet_files_grouped(data_dirs=None):
+    """Return parquet file paths grouped by directory, preserving shard order."""
+
+    dirs = DATA_DIRS if data_dirs is None else data_dirs
+    return [_parquet_files_in_dir(directory) for directory in dirs]
 
 def parquets_iter_batched(split, start=0, step=1):
     """
@@ -47,8 +87,11 @@ def parquets_iter_batched(split, start=0, step=1):
     - start/step are useful for skipping rows in DDP. e.g. start=rank, step=world_size
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
-    parquet_paths = list_parquet_files()
-    parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
+    grouped_paths = list_parquet_files_grouped()
+    if split == "train":
+        parquet_paths = [path for paths in grouped_paths for path in paths[:-1]]
+    else:
+        parquet_paths = [paths[-1] for paths in grouped_paths if paths]
     for filepath in parquet_paths:
         pf = pq.ParquetFile(filepath)
         for rg_idx in range(start, pf.num_row_groups, step):
